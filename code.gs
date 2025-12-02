@@ -1417,10 +1417,55 @@ function sendPendingAnswersForStore(store) {
 function sendAnswer(store, feedbackId, text) {
   try {
     let success, message, apiResponse;
+    
     if (store.marketplace === WB_CONFIG.MARKETPLACE_NAME) {
-      [success, message, apiResponse] = sendWbFeedbackAnswer(feedbackId, text, store.credentials.apiKey);
+      const result = sendWbFeedbackAnswer(feedbackId, text, store.credentials.apiKey);
+      
+      // ✅ ЗАЩИТА: Проверяем что вернулся массив
+      if (!Array.isArray(result)) {
+        log(`❌ ОШИБКА: sendWbFeedbackAnswer вернул не массив: ${typeof result} = ${JSON.stringify(result)}`);
+        
+        // Если вернулся boolean
+        if (typeof result === 'boolean') {
+          success = result;
+          message = result ? '' : 'Неизвестная ошибка';
+          apiResponse = result ? 'OK' : 'ERROR';
+        } else {
+          // Неизвестный формат
+          return { 
+            status: CONFIG.STATUS.ERROR, 
+            error: `Неправильный формат ответа API: ${typeof result}`, 
+            timestamp: new Date(), 
+            apiResponse: JSON.stringify(result) 
+          };
+        }
+      } else {
+        [success, message, apiResponse] = result;
+      }
+      
     } else if (store.marketplace === OZON_CONFIG.MARKETPLACE_NAME) {
-      [success, message, apiResponse] = sendOzonFeedbackAnswer(feedbackId, text, store.credentials.clientId, store.credentials.apiKey);
+      const result = sendOzonFeedbackAnswer(feedbackId, text, store.credentials.clientId, store.credentials.apiKey);
+      
+      // ✅ ЗАЩИТА: Проверяем что вернулся массив
+      if (!Array.isArray(result)) {
+        log(`❌ ОШИБКА: sendOzonFeedbackAnswer вернул не массив: ${typeof result}`);
+        
+        if (typeof result === 'boolean') {
+          success = result;
+          message = result ? '' : 'Неизвестная ошибка';
+          apiResponse = result ? 'OK' : 'ERROR';
+        } else {
+          return { 
+            status: CONFIG.STATUS.ERROR, 
+            error: `Неправильный формат ответа API: ${typeof result}`, 
+            timestamp: new Date(), 
+            apiResponse: JSON.stringify(result) 
+          };
+        }
+      } else {
+        [success, message, apiResponse] = result;
+      }
+      
     } else {
       return { status: CONFIG.STATUS.ERROR, error: 'Неизвестный маркетплейс', timestamp: '', apiResponse: '' };
     }
@@ -1846,19 +1891,24 @@ function getStores() {
 
 function saveStore(store) {
   log(`Сохранение магазина: ${store.name}${store.settings && store.settings.startDate ? ' (дата начала: ' + store.settings.startDate + ')' : ''}`);
+  
+  // ✅ ЗАЩИТА: Валидация входных данных
+  if (!store || !store.name || !store.marketplace) {
+    log(`❌ ОШИБКА: Некорректные данные магазина для сохранения`);
+    throw new Error('Некорректные данные магазина');
+  }
+  
   const stores = getStores();
   const storeIndex = stores.findIndex(s => s.id === store.id);
   
   if (typeof store.isActive === 'undefined') store.isActive = true;
-  // Ensure settings object exists
   if (!store.settings) store.settings = {};
   
-  // 🚀 КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: Проверяем изменения настроек
+  // ✅ ЗАЩИТА: Проверка изменений настроек
   let shouldResetProgress = false;
   if (storeIndex > -1) {
     const oldStore = stores[storeIndex];
     
-    // Проверяем изменение важных настроек, влияющих на пагинацию
     const oldStartDate = oldStore.settings?.startDate;
     const newStartDate = store.settings?.startDate;
     const oldIncludeAnswered = oldStore.settings?.includeAnswered;
@@ -1878,7 +1928,6 @@ function saveStore(store) {
     
     if (oldSortOldestFirst !== newSortOldestFirst) {
       log(`[${store.name}] 📊 ИЗМЕНЕНА настройка сортировки: sortOldestFirst ${oldSortOldestFirst} → ${newSortOldestFirst}`);
-      // Сортировка не влияет на пагинацию, но обнуляем для чистоты
       shouldResetProgress = true;
     }
     
@@ -1886,16 +1935,46 @@ function saveStore(store) {
   } else {
     store.id = store.id || new Date().getTime().toString(); 
     stores.push(store);
-    shouldResetProgress = false; // Новый магазин - нет старого прогресса для сброса
+    shouldResetProgress = false;
   }
   
-  // 🚀 СБРАСЫВАЕМ ПРОГРЕСС при изменении критических настроек
+  // ✅ ЗАЩИТА: Try-catch для записи в PropertyService
+  try {
+    const storesJson = JSON.stringify(stores);
+    
+    // ✅ ЗАЩИТА: Проверяем что JSON не пустой
+    if (!storesJson || storesJson === '[]' || storesJson === 'null') {
+      log(`❌ КРИТИЧЕСКАЯ ОШИБКА: Попытка записать пустой список магазинов!`);
+      log(`❌ Список магазинов до записи: ${JSON.stringify(stores)}`);
+      throw new Error('Попытка записать пустой список магазинов');
+    }
+    
+    log(`💾 Запись ${stores.length} магазинов в PropertyService (${storesJson.length} байт)`);
+    PropertiesService.getUserProperties().setProperty(CONFIG.PROPERTIES_KEY, storesJson);
+    
+    // ✅ ПРОВЕРКА: Читаем обратно для верификации
+    const savedStoresJson = PropertiesService.getUserProperties().getProperty(CONFIG.PROPERTIES_KEY);
+    const savedStores = savedStoresJson ? JSON.parse(savedStoresJson) : [];
+    
+    if (savedStores.length !== stores.length) {
+      log(`❌ ОШИБКА ЗАПИСИ: сохранено ${savedStores.length} вместо ${stores.length}`);
+      throw new Error('Не все магазины записались в PropertyService');
+    }
+    
+    log(`✅ Магазин "${store.name}" успешно сохранен (всего ${savedStores.length} магазинов)`);
+    
+  } catch (error) {
+    log(`❌ КРИТИЧЕСКАЯ ОШИБКА записи магазина: ${error.message}`);
+    log(`❌ Stack trace: ${error.stack}`);
+    throw error;
+  }
+  
+  // Сбрасываем прогресс при изменении критических настроек
   if (shouldResetProgress) {
     resetStoreProgress(store.id);
     log(`[${store.name}] 🔄 СБРОШЕН прогресс обработки из-за изменения настроек`);
   }
   
-  PropertiesService.getUserProperties().setProperty(CONFIG.PROPERTIES_KEY, JSON.stringify(stores));
   createOrGetSheet(`Отзывы (${store.name})`, CONFIG.HEADERS);
   return getStores();
 }
